@@ -10,6 +10,11 @@ import { CHARACTER_ROSTER } from './characters.js';
 export class ServerCombatMatch {
   constructor(matchId, p1CharId = 'gipsy', p2CharId = 'leatherback', options = {}) {
     this.matchId = matchId;
+    this.matchSeq = 0; // guarantees a distinct key even within the same millisecond
+    this.matchKey = `${matchId}-${Date.now().toString(36)}-${this.matchSeq}`;
+    this.eventSeq = 0;
+    this.stepMs = 40;
+    this.waitingForClients = false; // scene-ready barrier: countdown holds while true
     this.tick = 0;
     this.gameState = 'countdown'; // 'countdown' | 'fighting' | 'finisher_cinematic' | 'abyssal_beam' | 'reactor_overdrive' | 'round_over' | 'match_over' | 'paused_disconnect'
     this.previousStateBeforeDisconnect = null;
@@ -170,15 +175,18 @@ export class ServerCombatMatch {
 
   update(dt) {
     this.tick++;
-    this.events = [];
+    // NOTE: events are NOT cleared here. They persist until a snapshot that
+    // carries them has been emitted (drainEvents), so events raised outside
+    // update() (pause/resume/rematch) are never lost.
 
     // Pause handling during disconnect grace window
     if (this.gameState === 'paused_disconnect') {
       return;
     }
 
-    // Countdown before round starts
+    // Countdown before round starts (held until every client has built its scene)
     if (this.gameState === 'countdown') {
+      if (this.waitingForClients) return;
       this.countdownTimer -= dt;
       if (this.countdownTimer <= 0) {
         this.gameState = 'fighting';
@@ -1514,6 +1522,7 @@ export class ServerCombatMatch {
   }
 
   resetMatch() {
+    this.matchKey = `${this.matchId}-${Date.now().toString(36)}-${++this.matchSeq}`;
     this.cleanupAbyssalBeam();
     this.cleanupReactorOverdrive();
     this.cleanupFinisherCinematic();
@@ -1539,8 +1548,22 @@ export class ServerCombatMatch {
     }
   }
 
+  // Stamp unique ids and hand events to the caller; caller emits then we clear.
+  drainEvents() {
+    const out = this.events;
+    for (const ev of out) {
+      if (!ev.id) ev.id = `${this.matchKey}:${++this.eventSeq}`;
+    }
+    this.events = [];
+    return out;
+  }
+
   getSnapshot() {
     return {
+      t: Date.now(),
+      stepMs: this.stepMs,
+      matchKey: this.matchKey,
+      waitingForClients: !!this.waitingForClients,
       tick: this.tick,
       gameState: this.gameState,
       roundDuration: this.roundDuration,
@@ -1613,7 +1636,7 @@ export class ServerCombatMatch {
         vx: Number(p.vx.toFixed(2)),
         vz: Number(p.vz.toFixed(2))
       })),
-      events: this.events
+      events: this.drainEvents()
     };
   }
 }

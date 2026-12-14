@@ -3,11 +3,17 @@
    Constants, message schemas, room code generation, and payload validators.
    ============================================================================= */
 
+// protocol.js is imported by BOTH Node and the browser; `process` does not exist in browsers.
+const _env = (typeof process !== 'undefined' && process.env) ? process.env : {};
+
 export const NETWORK_CONFIG = {
   TICK_RATE: 25, // 25 updates per second
   TICK_INTERVAL_MS: 40, // 40ms per authoritative server frame
   RECONNECT_WINDOW_SEC: 15,
+  LOBBY_GRACE_MS: Number(_env.LOBBY_GRACE_MS) || 15000, // hold a dropped lobby slot this long before freeing it
   MAX_ROOM_IDLE_SEC: 180,
+  SCENE_READY_TIMEOUT_MS: Number(_env.SCENE_READY_TIMEOUT_MS) || 30000,
+  MAX_CATCHUP_STEPS: 8,
   CLIENT_INTERPOLATION_OFFSET_MS: 80,
   ALLOWED_CHARACTERS: ['gipsy', 'leatherback'],
   ALLOWED_ACTIONS: [
@@ -37,6 +43,7 @@ export const MSG = {
   QUICKMATCH_QUEUE: 'quickmatch:queue',
   QUICKMATCH_CANCEL: 'quickmatch:cancel',
   SESSION_RECONNECT: 'session:reconnect',
+  MATCH_SCENE_READY: 'match:scene_ready',
 
   // Server -> Client
   ROOM_CREATED: 'room:created',
@@ -50,7 +57,9 @@ export const MSG = {
   MATCH_RECONNECTED: 'match:reconnected',
   MATCH_ABANDONED: 'match:abandoned',
   MATCH_REMATCH_UPDATE: 'match:rematch_update',
-  QUICKMATCH_STATUS: 'quickmatch:status'
+  QUICKMATCH_STATUS: 'quickmatch:status',
+  SESSION_INVALID: 'session:invalid',
+  MATCH_CANCELLED: 'match:cancelled'
 };
 
 const ROOM_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // excludes ambiguous 0, O, 1, I

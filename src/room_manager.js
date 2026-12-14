@@ -15,11 +15,26 @@ export class RoomManager {
     this.socketToRoom = new Map(); // socket.id -> roomCode
     this.sessions = new Map(); // sessionToken -> SessionData
     this.quickMatchQueue = []; // array of { socket, playerName, charId }
+    this.lobbyGraceTimers = new Map(); // 'CODE:slot' -> Timeout
 
-    // Start 25Hz global simulation tick
+    // Drift-corrected 25Hz simulation tick. setInterval alone drifts/jitters
+    // (measured late firing), so advance by REAL elapsed time in fixed steps,
+    // capped so a long stall can't trigger a death spiral.
+    this.stepMs = NETWORK_CONFIG.TICK_INTERVAL_MS;
+    this.lastTickAt = Date.now();
+    this.accumulatorMs = 0;
     this.tickInterval = setInterval(() => {
-      this.tickActiveMatches(NETWORK_CONFIG.TICK_INTERVAL_MS / 1000);
-    }, NETWORK_CONFIG.TICK_INTERVAL_MS);
+      const now = Date.now();
+      this.accumulatorMs += now - this.lastTickAt;
+      this.lastTickAt = now;
+      let steps = 0;
+      while (this.accumulatorMs >= this.stepMs && steps < NETWORK_CONFIG.MAX_CATCHUP_STEPS) {
+        this.tickActiveMatches(this.stepMs / 1000);
+        this.accumulatorMs -= this.stepMs;
+        steps++;
+      }
+      if (steps === NETWORK_CONFIG.MAX_CATCHUP_STEPS) this.accumulatorMs = 0; // drop unrecoverable backlog
+    }, Math.max(5, Math.floor(this.stepMs / 2)));
 
     // Periodic room cleanup for idle rooms
     this.cleanupInterval = setInterval(() => {
@@ -114,7 +129,8 @@ export class RoomManager {
     }
 
     if (room.p1 && room.p2) {
-      socket.emit(MSG.ROOM_ERROR, { message: 'Room is full (2/2 players).' });
+      const held = (room.p1 && !room.p1.connected) || (room.p2 && !room.p2.connected);
+      socket.emit(MSG.ROOM_ERROR, { message: held ? 'A player is reconnecting to this room. Try again in a few seconds.' : 'Room is full (2/2 players).' });
       return null;
     }
 
@@ -261,6 +277,7 @@ export class RoomManager {
   checkBothReadyAndLoaded(room) {
     if (room.status !== 'lobby') return;
     if (!room.p1 || !room.p2) return;
+    if (!room.p1.connected || !room.p2.connected) return;
 
     // Both players must be ready and have assets fully loaded (100%) to start countdown
     if (room.p1.ready && room.p2.ready && (room.p1.assetProgress || 0) >= 100 && (room.p2.assetProgress || 0) >= 100) {
@@ -275,6 +292,12 @@ export class RoomManager {
     // Create authoritative combat match
     room.match = new ServerCombatMatch(room.code, room.p1.charId, room.p2.charId);
 
+    // Scene-ready barrier: hold the countdown until every client that supports
+    // it reports its fighters are built. Old clients that never ack are not waited on.
+    room.sceneReady = { p1: !this.clientSupportsSceneAck(room.p1), p2: !this.clientSupportsSceneAck(room.p2) };
+    room.match.waitingForClients = !(room.sceneReady.p1 && room.sceneReady.p2);
+    this.armSceneReadyTimeout(room);
+
     console.log(`[RoomManager] Starting countdown for room ${room.code}: ${room.p1.charId} vs ${room.p2.charId}`);
 
     this.io.to(room.code).emit(MSG.MATCH_COUNTDOWN, {
@@ -284,6 +307,48 @@ export class RoomManager {
     });
 
     // Match transition happens via match.update tick
+  }
+
+  clientSupportsSceneAck(player) {
+    if (!player) return false;
+    const sock = this.io.sockets && this.io.sockets.sockets ? this.io.sockets.sockets.get(player.socketId) : null;
+    return !!(sock && sock.handshake && sock.handshake.auth && sock.handshake.auth.sceneAck);
+  }
+
+  armSceneReadyTimeout(room) {
+    if (room.sceneTimeout) clearTimeout(room.sceneTimeout);
+    if (!room.match || !room.match.waitingForClients) return;
+    room.sceneTimeout = setTimeout(() => {
+      room.sceneTimeout = null;
+      if (room.match && room.match.waitingForClients && room.status === 'countdown') {
+        this.cancelMatchBeforeStart(room, 'A player failed to finish loading in time. The match was cancelled without a result.');
+      }
+    }, NETWORK_CONFIG.SCENE_READY_TIMEOUT_MS);
+    if (room.sceneTimeout.unref) room.sceneTimeout.unref();
+  }
+
+  cancelMatchBeforeStart(room, message) {
+    room.match = null;
+    room.sceneReady = null;
+    room.status = 'lobby';
+    if (room.p1) room.p1.ready = false;
+    if (room.p2) room.p2.ready = false;
+    room.lastActive = Date.now();
+    this.io.to(room.code).emit(MSG.MATCH_CANCELLED, { message });
+    this.broadcastRoomUpdate(room);
+  }
+
+  handleSceneReady(socket) {
+    const room = this.getRoomBySocket(socket);
+    if (!room || !room.match || !room.sceneReady || room.status !== 'countdown') return;
+    if (room.p1 && room.p1.socketId === socket.id) room.sceneReady.p1 = true;
+    else if (room.p2 && room.p2.socketId === socket.id) room.sceneReady.p2 = true;
+    else return;
+    if (room.sceneReady.p1 && room.sceneReady.p2) {
+      room.match.waitingForClients = false;
+      if (room.sceneTimeout) { clearTimeout(room.sceneTimeout); room.sceneTimeout = null; }
+      console.log(`[RoomManager] Room ${room.code}: both scenes ready, countdown starts.`);
+    }
   }
 
   // --- QUICK MATCH QUEUE ---
@@ -439,27 +504,12 @@ export class RoomManager {
     if (slot === 'p2' && room.p2) room.p2.connected = false;
 
     if (room.status === 'lobby') {
-      if (slot === 'p2') {
-        room.p2 = null;
-        if (room.p1) room.p1.ready = false;
-        this.broadcastRoomUpdate(room);
-      } else if (slot === 'p1') {
-        if (room.p2 && room.p2.connected) {
-          room.p1 = room.p2;
-          room.p2 = null;
-          room.p1.ready = false;
-          this.sessions.set(room.p1.sessionToken, { roomCode: code, slot: 'p1' });
-          this.broadcastRoomUpdate(room);
-        } else {
-          // Give 25s grace period before destroying empty lobby
-          setTimeout(() => {
-            const currentRoom = this.rooms.get(code);
-            if (currentRoom && currentRoom.status === 'lobby' && !currentRoom.p1?.connected && !currentRoom.p2?.connected) {
-              this.destroyRoom(code);
-            }
-          }, 25000);
-        }
-      }
+      // A dropped socket (network blip, tab throttling, mobile sleep) must NOT
+      // free the slot immediately. Keep it, mark it disconnected, and only
+      // release it if the player fails to come back within the grace window.
+      this.socketToRoom.delete(socket.id);
+      this.broadcastRoomUpdate(room);
+      this.startLobbyGrace(room, slot);
       return;
     }
 
@@ -482,10 +532,65 @@ export class RoomManager {
     }
   }
 
+  // --- LOBBY GRACE PERIOD ---
+
+  startLobbyGrace(room, slot) {
+    const key = `${room.code}:${slot}`;
+    this.cancelLobbyGrace(room.code, slot);
+    const graceMs = NETWORK_CONFIG.LOBBY_GRACE_MS || 15000;
+    const timer = setTimeout(() => {
+      this.lobbyGraceTimers.delete(key);
+      this.expireLobbySlot(room.code, slot);
+    }, graceMs);
+    if (timer.unref) timer.unref();
+    this.lobbyGraceTimers.set(key, timer);
+  }
+
+  cancelLobbyGrace(code, slot) {
+    const key = `${code}:${slot}`;
+    const t = this.lobbyGraceTimers.get(key);
+    if (t) {
+      clearTimeout(t);
+      this.lobbyGraceTimers.delete(key);
+    }
+  }
+
+  expireLobbySlot(code, slot) {
+    const room = this.rooms.get(code);
+    if (!room || room.status !== 'lobby') return;
+    const player = room[slot];
+    if (!player || player.connected) return; // came back in time
+
+    this.sessions.delete(player.sessionToken);
+    room[slot] = null;
+
+    if (slot === 'p1' && room.p2) {
+      // Host gone for good: promote guest
+      room.p1 = room.p2;
+      room.p2 = null;
+      this.sessions.set(room.p1.sessionToken, { roomCode: code, slot: 'p1' });
+      this.io.to(room.p1.socketId).emit(MSG.ROOM_JOINED, {
+        roomCode: code,
+        sessionToken: room.p1.sessionToken,
+        slot: 'p1',
+        room: this.serializeRoom(room)
+      });
+    }
+    if (room.p1) room.p1.ready = false;
+
+    if (!room.p1 && !room.p2) {
+      this.destroyRoom(code);
+      return;
+    }
+    this.broadcastRoomUpdate(room);
+  }
+
   reconnectPlayer(socket, sessionToken) {
     const sess = this.sessions.get(sessionToken);
     if (!sess) {
-      socket.emit(MSG.ROOM_ERROR, { message: 'Invalid or expired session token.' });
+      // Stale token (room gone / slot expired). Tell the client quietly so it
+      // can drop the token instead of showing a scary error.
+      socket.emit(MSG.SESSION_INVALID, {});
       return null;
     }
 
@@ -508,8 +613,11 @@ export class RoomManager {
       room.reconnectTimeout = null;
     }
 
+    this.cancelLobbyGrace(room.code, slot);
+    if (player.socketId && player.socketId !== socket.id) this.socketToRoom.delete(player.socketId);
     player.socketId = socket.id;
     player.connected = true;
+    room.lastActive = Date.now();
     this.socketToRoom.set(socket.id, room.code);
     socket.join(room.code);
 
@@ -534,6 +642,7 @@ export class RoomManager {
       this.io.to(room.code).emit(MSG.MATCH_RECONNECTED, { slot, name: player.name });
     }
 
+    if (room.status === 'lobby') this.broadcastRoomUpdate(room);
     console.log(`[RoomManager] Player ${player.name} (${slot}) successfully reconnected to ${room.code}`);
     return room;
   }
@@ -602,6 +711,9 @@ export class RoomManager {
     if (!room) return;
 
     if (room.reconnectTimeout) clearTimeout(room.reconnectTimeout);
+    this.cancelLobbyGrace(code, 'p1');
+    this.cancelLobbyGrace(code, 'p2');
+    if (room.sceneTimeout) clearTimeout(room.sceneTimeout);
 
     if (room.p1 && room.p1.sessionToken) this.sessions.delete(room.p1.sessionToken);
     if (room.p2 && room.p2.sessionToken) this.sessions.delete(room.p2.sessionToken);
