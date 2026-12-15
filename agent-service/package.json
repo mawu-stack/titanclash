@@ -1,0 +1,10 @@
+{
+  "name": "titan-clash-agents",
+  "version": "1.0.0",
+  "description": "Multi-agent (Analyst -> Tactician -> Reviewer) strategy service for the Titan Clash CPU opponent",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": { "start": "node src/server.js", "test": "node --test --test-force-exit --test-timeout=30000 test/*.test.js" },
+  "dependencies": { "express": "^4.19.2" },
+  "engines": { "node": ">=18" }
+}
