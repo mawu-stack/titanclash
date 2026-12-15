@@ -156,6 +156,10 @@ io.on('connection', (socket) => {
     roomManager.cancelQuickMatch(socket);
   });
 
+  socket.on(MSG.MATCH_SCENE_READY, () => {
+    roomManager.handleSceneReady(socket);
+  });
+
   // Session Reconnection
   socket.on(MSG.SESSION_RECONNECT, (data = {}) => {
     roomManager.reconnectPlayer(socket, data.sessionToken);

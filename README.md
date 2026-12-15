@@ -89,10 +89,10 @@ Under the **Environment Variables** section on Render, add:
 
 5. Click **Deploy Web Service**.
 6. When deployment finishes, Render will provide a public URL, for example:
-   `https://titan-clash-server.onrender.com`
+   `https://titanclash.onrender.com`
 
 7. Test it in your browser or curl:
-   `https://titan-clash-server.onrender.com/health`
+   `https://titanclash.onrender.com/health`
 
 ---
 
@@ -102,18 +102,18 @@ Once your Render server is live, connect your Netlify frontend (`https://titan-c
 
 ### Option A: Via URL Parameter (Fastest & No Re-deploy Needed)
 Share or bookmark this link:
-`https://titan-clashers.netlify.app/?server=https://titan-clash-server.onrender.com`
+`https://titan-clashers.netlify.app/?server=https://titanclash.onrender.com`
 The frontend will store this URL in your browser's `localStorage` and remember it for subsequent visits.
 
 ### Option B: From the Game Menu
 1. Open https://titan-clashers.netlify.app/
 2. Click the server status icon / "Multiplayer Server" in Settings or the offline modal.
-3. Paste `https://titan-clash-server.onrender.com` and click **Connect**.
+3. Paste `https://titanclash.onrender.com` and click **Connect**.
 
 ### Option C: Set as Permanent Default in `js/config.js`
 In the main game repository, edit `js/config.js`:
 ```javascript
-export const DEFAULT_SERVER_URL = 'https://titan-clash-server.onrender.com';
+export const DEFAULT_SERVER_URL = 'https://titanclash.onrender.com';
 ```
 Commit and push to Netlify.
 
